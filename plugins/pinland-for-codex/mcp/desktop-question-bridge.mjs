@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { CodexDesktopIPCClient } from "./codex-desktop-ipc-client.mjs";
+import { externalApprovalFromDesktopRequests, projectDesktopApprovalRequest } from "./external-approval.mjs";
 import { projectAsyncQuestionTurns, patchAsyncQuestionTurns, pendingAsyncQuestions,
   hasAsyncQuestionReceipt, asyncQuestionRoute } from "./desktop-async-questions.mjs";
 
@@ -54,7 +55,7 @@ export function desktopQuestionAnswer(question, values) {
 function projectRequests(requests) {
   if (!Array.isArray(requests) || requests.length > 128
       || Buffer.byteLength(JSON.stringify(requests)) > 256000) throw Error("invalid requests");
-  return requests.map(r => r?.method === METHOD ? structuredClone(r) : { id: r?.id, method: r?.method });
+  return requests.map(r => r?.method === METHOD ? structuredClone(r) : projectDesktopApprovalRequest(r));
 }
 
 /** Apply only the requests subtree of an authenticated, revision-matched
@@ -72,6 +73,23 @@ export function patchQuestionRequests(requests, patches) {
       if (patch.op === "remove") result = [];
       else result = projectRequests(patch.value);
       continue;
+    }
+    const request = result[path[1]];
+    if (request?.method !== METHOD && path.length > 2) {
+      if (!["id", "method", "params"].includes(path[2])) continue;
+      if (path[2] === "params" && path.length > 3 && !["threadId", "turnId"].includes(path[3])) {
+        // Approval inputs are deliberately absent from this projection. Their
+        // patches must not invalidate a still-pending human approval or cause
+        // it to disappear and alert again after a fresh snapshot.
+        if (request?.method === "mcpServer/elicitation/request" && path[3] === "_meta"
+            && (path.length === 4 || (path.length === 5 && path[4] === "connector_id"))) {
+          const connector = patch.op === "remove" ? undefined
+            : path.length === 4 ? patch.value?.connector_id : patch.value;
+          if (connector === "computer-use") request.params.computerUse = true;
+          else delete request.params.computerUse;
+        }
+        continue;
+      }
     }
     let parent = result;
     for (const key of path.slice(1, -1)) {
@@ -172,6 +190,12 @@ export class DesktopQuestionBridge {
     this.client?.writeMessage({ type: "broadcast", method: "thread-stream-following-changed", version: 1,
       sourceClientId: this.client.clientID, targetClientIds: [state.owner],
       params: { conversationId: state.id, hostId: "local", following } });
+  }
+
+  externalApproval(sessionID, liveTurnID) {
+    const state = this.states.get(sessionID);
+    if (!state?.owner || state.revision === null) return undefined;
+    return externalApprovalFromDesktopRequests(state.requests, sessionID, liveTurnID);
   }
 
   receive(message) {

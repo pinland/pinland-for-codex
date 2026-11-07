@@ -53,6 +53,9 @@ move plugin files manually.
   turn twice; an uncertain result must be checked in Codex and cannot be retried
   from the card.
 - A pinned task expands the notch when it completes without stealing focus.
+- Approval alerts expand the notch only when a person needs to decide. Codex's
+  automatic reviewer does not trigger an approval alert. A native human request,
+  including a Computer Use approval during automatic review, still does.
 - A permission request delivered through the trusted hook can be allowed or
   denied from its Pinland preview, including a turn owned by the companion.
   An older or not-yet-reloaded task

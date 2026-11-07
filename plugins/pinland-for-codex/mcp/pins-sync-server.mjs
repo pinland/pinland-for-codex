@@ -904,7 +904,9 @@ async function runSyncLoop() {
   const currentTitlesCache = new Map();
   const currentTitleIndex = new CurrentTitleIndex();
   const legacyHistoryTracker = new LegacyHistoryTailTracker();
-  const externalApprovalTracker = new ExternalApprovalSnapshotTracker();
+  const externalApprovalTracker = new ExternalApprovalSnapshotTracker({
+    nativeApproval: (sessionID, turnID) => desktopQuestions.externalApproval(sessionID, turnID)
+  });
   const snapshotSyncState = new NativePinSnapshotSyncState(nextRevision);
   const ownsSync = () => isLeader && !shuttingDown && currentLeaderOwner()?.token === ownerToken;
   const producer = { runtime_id: ownerToken, plugin_version: runningPluginIdentity.version };

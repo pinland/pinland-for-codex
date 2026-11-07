@@ -50,6 +50,21 @@ case "$mode" in
     ;;
 esac
 
+# PermissionRequest also runs before Codex's automatic reviewer. Only relay
+# a known user-reviewed turn; otherwise return no decision immediately so
+# Codex can review it itself or create its native human approval request.
+if [[ "$mode" == "lifecycle" && "$event_name" == "PermissionRequest" ]]; then
+  reviewer_root="${PLUGIN_ROOT:-}"
+  if [[ ! -x "$reviewer_root/scripts/launch-pinland-mcp" \
+     || ! -f "$reviewer_root/mcp/approval-reviewer.mjs" ]]; then
+    exit 0
+  fi
+  reviewer="$(/usr/bin/printf '%s' "$payload" \
+    | "$reviewer_root/scripts/launch-pinland-mcp" \
+      "$reviewer_root/mcp/approval-reviewer.mjs" 2>/dev/null)"
+  [[ "$reviewer" == "user" ]] || exit 0
+fi
+
 function pinland_failure() {
   if [[ "$mode" == "manual-pin" ]]; then
     # All arguments are fixed strings below, never prompts, paths or raw errors.

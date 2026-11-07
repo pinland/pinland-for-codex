@@ -78,6 +78,22 @@ build, not a guaranteed public compatibility API. Unknown versions safely
 fall back to answering in Codex. New plugin tools/skills require a new Codex
 task to load; the elected companion can refresh independently.
 
+### Approval alerts
+
+Pinland expands for approvals that need a person. Desktop alerts come from the
+current native pending-request list, scoped to the active turn and cleared when
+Codex resolves the request. An unfinished escalated tool call is never evidence
+of a pending approval: it may be undergoing automatic review or already running.
+The existing authenticated follower subscription observes these requests without
+retaining commands, arguments or approval reasons.
+
+The synchronous permission hook relays shell and file-change approvals only
+when the current turn explicitly uses the user reviewer (including the legacy
+default). Automatic and unknown reviewers return no decision immediately. MCP
+apps and other permission requests stay on Codex's native route, since their
+reviewer can differ from the turn's default; any resulting human prompt is still
+eligible for the Desktop alert. No approval policy is changed.
+
 ### Sync diagnostics
 
 Pinland Settings separates **Paired** (credentials exist) from native pin sync.

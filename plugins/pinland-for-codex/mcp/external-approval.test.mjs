@@ -1,164 +1,114 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-
 import {
   boundExternalApproval,
   discoverRolloutPath,
   ExternalApprovalSnapshotTracker,
-  extractExternalApprovalFromRolloutText
+  externalApprovalFromDesktopRequests,
+  projectDesktopApprovalRequest
 } from "./external-approval.mjs";
 
-function rolloutLine(payload) {
-  return JSON.stringify({ type: "response_item", payload });
-}
+const active = [{ session_id: "task", live_turn: { turn_id: "turn", is_active: true } }];
+const request = (method = "item/commandExecution/requestApproval", extra = {}) => ({
+  id: "native-request", method, params: { threadId: "task", turnId: "turn", ...extra }
+});
+const marker = {
+  turn_id: "turn", kind: "command", tool_name: "Codex", summary: "Approval required in Codex"
+};
 
-function escalatedCall({
-  callID = "call-1",
-  turnID = "turn-1",
-  command = "touch /private/sensitive-name"
-} = {}) {
-  return rolloutLine({
-    type: "custom_tool_call",
-    name: "exec",
-    call_id: callID,
-    input: `const r = await tools.exec_command({\n  cmd: ${JSON.stringify(command)},\n  sandbox_permissions: "require_escalated",\n  justification: "private reason"\n});`,
-    internal_chat_message_metadata_passthrough: { turn_id: turnID }
+test("a native human approval yields generic metadata without tool inputs or decision controls", () => {
+  const projected = projectDesktopApprovalRequest(request(undefined, {
+    command: "touch /private/sensitive-name", reason: "private reason",
+    permissions: { fileSystem: { write: ["/private/sensitive-name"] } }
+  }));
+  assert.deepEqual(projected, {
+    id: "native-request", method: "item/commandExecution/requestApproval",
+    params: { threadId: "task", turnId: "turn" }
   });
-}
-
-function permissionCall({
-  callID = "permission-1",
-  turnID = "turn-1"
-} = {}) {
-  return rolloutLine({
-    type: "custom_tool_call",
-    name: "exec",
-    call_id: callID,
-    input: `const result = await tools.request_permissions({
-  permissions: { file_system: { write: ["/private/sensitive-name"] } },
-  reason: "private reason"
-});`,
-    internal_chat_message_metadata_passthrough: { turn_id: turnID }
-  });
-}
-
-test("detects a current unmatched escalated nested exec without exposing its input", () => {
-  const approval = extractExternalApprovalFromRolloutText(
-    `${escalatedCall()}\n`,
-    { liveTurnID: "turn-1" }
-  );
-
-  assert.deepEqual(approval, {
-    turn_id: "turn-1",
-    kind: "command",
-    tool_name: "Codex",
-    summary: "Approval required in Codex"
-  });
-  assert.equal(JSON.stringify(approval).includes("sensitive-name"), false);
-  assert.equal(JSON.stringify(approval).includes("private reason"), false);
+  const { request_id, ...metadata } = externalApprovalFromDesktopRequests([projected], "task", "turn");
+  assert.deepEqual(metadata, marker);
+  assert.match(request_id, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(projected), /sensitive-name|private reason/);
+  assert.equal(Object.hasOwn(marker, "request_id"), false);
 });
 
-test("detects a current unmatched nested permission request without exposing its input", () => {
-  const approval = extractExternalApprovalFromRolloutText(
-    `${permissionCall()}\n`,
-    { liveTurnID: "turn-1" }
-  );
-
-  assert.deepEqual(approval, {
-    turn_id: "turn-1",
-    kind: "permissions",
-    tool_name: "Codex",
-    summary: "Approval required in Codex"
-  });
-  assert.equal(JSON.stringify(approval).includes("sensitive-name"), false);
-  assert.equal(JSON.stringify(approval).includes("private reason"), false);
+test("only current native human request types create approval markers", () => {
+  for (const [method, kind] of [["item/commandExecution/requestApproval", "command"],
+    ["item/fileChange/requestApproval", "file_change"], ["item/permissions/requestApproval", "permissions"],
+    ["mcpServer/elicitation/request", "permissions"]]) {
+    const requests = [projectDesktopApprovalRequest(request(method))];
+    assert.equal(externalApprovalFromDesktopRequests(requests, "task", "turn")?.kind, kind);
+    assert.equal(externalApprovalFromDesktopRequests(requests, "other-task", "turn"), null);
+    assert.equal(externalApprovalFromDesktopRequests(requests, "task", "old-turn"), null);
+  }
+  for (const method of ["item/autoApprovalReview/started", "item/autoApprovalReview/completed",
+    "item/tool/requestUserInput", "item/tool/call", "unknown"]) {
+    assert.equal(externalApprovalFromDesktopRequests([projectDesktopApprovalRequest(request(method))], "task", "turn"), null);
+  }
+  assert.equal(externalApprovalFromDesktopRequests([{ ...request(), id: null }], "task", "turn"), null);
 });
 
-test("matching output clears the external approval", () => {
-  const output = rolloutLine({
-    type: "custom_tool_call_output",
-    call_id: "call-1",
-    output: "private output"
+test("Computer Use human approval remains visible and private under automatic review", () => {
+  const raw = request("mcpServer/elicitation/request", {
+    _meta: { connector_id: "computer-use", private: "private metadata" }, message: "private reason"
   });
-  assert.equal(extractExternalApprovalFromRolloutText(
-    `${escalatedCall()}\n${output}\n`,
-    { liveTurnID: "turn-1" }
-  ), undefined);
+  const projected = projectDesktopApprovalRequest(raw);
+  assert.equal(externalApprovalFromDesktopRequests([projected], "task", "turn")?.kind, "computer_use");
+  assert.deepEqual(projectDesktopApprovalRequest(projected), projected);
+  assert.doesNotMatch(JSON.stringify(projected), /private metadata|private reason/);
+  for (const turnId of [undefined, null]) {
+    const threadScoped = projectDesktopApprovalRequest({ ...raw, params: { ...raw.params, turnId } });
+    assert.equal(externalApprovalFromDesktopRequests([threadScoped], "task", "turn")?.kind, "computer_use");
+    assert.equal(externalApprovalFromDesktopRequests([projectDesktopApprovalRequest(request(undefined, { turnId }))],
+      "task", "turn"), null, "Command approval must still have a matching turn");
+  }
 });
 
-test("matching output clears a nested permission request", () => {
-  const output = rolloutLine({
-    type: "custom_tool_call_output",
-    call_id: "permission-1",
-    output: "private output"
-  });
-  assert.equal(extractExternalApprovalFromRolloutText(
-    `${permissionCall()}\n${output}\n`,
-    { liveTurnID: "turn-1" }
-  ), undefined);
+test("unknown native state and unfinished escalated tools never produce a speculative alert", async () => {
+  let reads = 0;
+  const tracker = new ExternalApprovalSnapshotTracker({ discover: () => { reads++; throw Error("must not scan rollouts"); } });
+  for (const approvalsReviewer of ["user", "guardian_subagent", "auto_review", "future-reviewer"]) {
+    const result = await tracker.attach([{ ...active[0], approvalsReviewer,
+      external_approval: marker, pending_tool: { sandbox_permissions: "require_escalated", has_output: false } }]);
+    assert.equal(result[0].external_approval, null);
+  }
+  assert.equal(reads, 0);
 });
 
-test("ignores ordinary exec, other turns, malformed lines, and lookalike text", () => {
-  const ordinary = rolloutLine({
-    type: "custom_tool_call",
-    name: "exec",
-    call_id: "ordinary",
-    input: "await tools.exec_command({ cmd: \"pwd\" });",
-    internal_chat_message_metadata_passthrough: { turn_id: "turn-1" }
+test("native resolution clears an approval even while its escalated command is still running", async () => {
+  let requests = [projectDesktopApprovalRequest(request())];
+  const expected = externalApprovalFromDesktopRequests(requests, "task", "turn");
+  const tracker = new ExternalApprovalSnapshotTracker({
+    nativeApproval: (sessionID, turnID) => externalApprovalFromDesktopRequests(requests, sessionID, turnID)
   });
-  const lookalike = rolloutLine({
-    type: "message",
-    input: "tools.exec_command({ sandbox_permissions: 'require_escalated' })",
-    internal_chat_message_metadata_passthrough: { turn_id: "turn-1" }
-  });
-  const ordinaryQuestion = rolloutLine({
-    type: "custom_tool_call",
-    name: "exec",
-    call_id: "question",
-    input: "await tools.request_user_input({ question: 'continue?' });",
-    internal_chat_message_metadata_passthrough: { turn_id: "turn-1" }
-  });
-  const text = [
-    "not json",
-    ordinary,
-    escalatedCall({ callID: "other", turnID: "turn-2" }),
-    lookalike,
-    ordinaryQuestion
-  ].join("\n");
-  assert.equal(extractExternalApprovalFromRolloutText(text, {
-    liveTurnID: "turn-1"
-  }), undefined);
+  assert.deepEqual((await tracker.attach(active))[0].external_approval, expected);
+  requests = [];
+  assert.equal((await tracker.attach(active))[0].external_approval, null);
+  requests = [projectDesktopApprovalRequest(request())];
+  assert.equal((await tracker.attach([{ ...active[0], live_turn: { turn_id: "next-turn", is_active: true } }]))[0].external_approval, null);
 });
 
-test("ignores an ordinary command whose text mentions request_permissions", () => {
-  const diagnostic = rolloutLine({
-    type: "custom_tool_call",
-    name: "exec",
-    call_id: "diagnostic",
-    input: `const result = await tools.exec_command({
-  cmd: "rg 'tools.request_permissions({' ."
-});`,
-    internal_chat_message_metadata_passthrough: { turn_id: "turn-1" }
-  });
-
-  assert.equal(extractExternalApprovalFromRolloutText(
-    `${diagnostic}\n`,
-    { liveTurnID: "turn-1" }
-  ), undefined);
+test("sequential same-kind approvals carry distinct opaque identities and repeated snapshots keep theirs", () => {
+  const first = projectDesktopApprovalRequest({ ...request(), id: 8 });
+  const second = projectDesktopApprovalRequest({ ...request(), id: "8" });
+  const a = externalApprovalFromDesktopRequests([first], "task", "turn");
+  assert.deepEqual(externalApprovalFromDesktopRequests([first], "task", "turn"), a);
+  assert.notEqual(externalApprovalFromDesktopRequests([second], "task", "turn").request_id, a.request_id);
+  assert.equal(boundExternalApproval({ ...marker, request_id: "x".repeat(129) }), undefined);
 });
 
-test("drops a partial first JSONL fragment from a bounded tail", () => {
-  const text = `${escalatedCall({ callID: "cut" })}\n${escalatedCall({ callID: "whole" })}\n`;
-  const approval = extractExternalApprovalFromRolloutText(text, {
-    liveTurnID: "turn-1",
-    startedMidLine: true
-  });
-  assert.deepEqual(approval, {
-    turn_id: "turn-1",
-    kind: "command",
-    tool_name: "Codex",
-    summary: "Approval required in Codex"
-  });
+test("tracker does not surface native approvals for inactive turns or accept a mismatched marker", async () => {
+  let calls = 0;
+  const tracker = new ExternalApprovalSnapshotTracker({ nativeApproval: () => { calls++; return marker; } });
+  const result = await tracker.attach([
+    ...active,
+    { session_id: "done", live_turn: { turn_id: "turn", is_active: false } },
+    { session_id: "idle", live_turn: null },
+    { session_id: "", live_turn: active[0].live_turn }
+  ]);
+  assert.deepEqual(result.map(s => s.external_approval), [marker, null, null, null]);
+  assert.equal(calls, 1);
+  assert.equal((await tracker.attach([{ ...active[0], live_turn: { turn_id: "new-turn", is_active: true } }]))[0].external_approval, null);
 });
 
 test("bounds external approval metadata", () => {
@@ -216,82 +166,4 @@ test("rollout discovery reads filenames only, matches the exact task suffix, and
 
   assert.equal(result, "/sessions/new/rollout-new-task-1.jsonl");
   assert.deepEqual(touched.sort(), [...stats.keys()].sort());
-});
-
-test("tracker inspects only active pinned tasks, caches unchanged tails, and clears terminal turns", async () => {
-  let discoveryCalls = 0;
-  let readCalls = 0;
-  let tail = {
-    text: `${escalatedCall()}\n`,
-    startedMidLine: false,
-    size: 100,
-    modifiedAt: 200
-  };
-  const tracker = new ExternalApprovalSnapshotTracker({
-    sessionsRoot: "/unused",
-    discover: async (_root, sessionID) => {
-      discoveryCalls += 1;
-      return `/rollouts/${sessionID}.jsonl`;
-    },
-    stat: async () => ({ size: tail.size, mtimeMs: tail.modifiedAt }),
-    readTail: async () => {
-      readCalls += 1;
-      return tail;
-    }
-  });
-  const active = [{
-    session_id: "task-1",
-    live_turn: { turn_id: "turn-1", status: "interrupted", is_active: true }
-  }];
-
-  const first = await tracker.attach(active);
-  const unchanged = await tracker.attach(active);
-  const inactive = await tracker.attach([{
-    session_id: "task-1",
-    live_turn: { turn_id: "turn-1", status: "completed", is_active: false }
-  }]);
-  const noTurn = await tracker.attach([{ session_id: "task-2", live_turn: null }]);
-
-  assert.equal(discoveryCalls, 1);
-  assert.equal(readCalls, 1);
-  assert.deepEqual(first[0].external_approval, {
-    turn_id: "turn-1",
-    kind: "command",
-    tool_name: "Codex",
-    summary: "Approval required in Codex"
-  });
-  assert.deepEqual(unchanged[0].external_approval, first[0].external_approval);
-  assert.equal(inactive[0].external_approval, null);
-  assert.equal(noTurn[0].external_approval, null);
-});
-
-test("tracker clears the alert after the matching output appears", async () => {
-  let tail = {
-    text: `${escalatedCall()}\n`,
-    startedMidLine: false,
-    size: 100,
-    modifiedAt: 200
-  };
-  const tracker = new ExternalApprovalSnapshotTracker({
-    sessionsRoot: "/unused",
-    discover: async () => "/rollout.jsonl",
-    stat: async () => ({ size: tail.size, mtimeMs: tail.modifiedAt }),
-    readTail: async () => tail
-  });
-  const active = [{
-    session_id: "task-1",
-    live_turn: { turn_id: "turn-1", status: "interrupted", is_active: true }
-  }];
-  assert.notEqual((await tracker.attach(active))[0].external_approval, null);
-
-  tail = {
-    text: `${escalatedCall()}\n${rolloutLine({
-      type: "custom_tool_call_output",
-      call_id: "call-1"
-    })}\n`,
-    startedMidLine: false,
-    size: 200,
-    modifiedAt: 300
-  };
-  assert.equal((await tracker.attach(active))[0].external_approval, null);
 });

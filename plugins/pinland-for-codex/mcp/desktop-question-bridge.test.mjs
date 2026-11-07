@@ -129,3 +129,76 @@ test("receipt requires original request type, turn, complete flag, and exact ans
     assert.equal(hasQuestionReceipt({ ...receipt, ...change }, q, response), false);
   }
 });
+
+test("automatic review items do not alert, while current native human approvals do", async () => {
+  const h = harness(); await h.bridge.update(["task"], "token", "epoch");
+  assert.equal(h.bridge.externalApproval("task", "turn"), undefined);
+  h.emit({ type: "snapshot", revision: 1, conversationState: { requests: [],
+    currentPermissions: { approvalsReviewer: "guardian_subagent" },
+    turnHistory: { kind: "canonical", history: { entitiesByKey: {
+      turn: { turnId: "turn", status: "inProgress", items: [
+        { id: "review", type: "automaticApprovalReview", status: "inProgress", action: { command: "private command" } }
+      ] }
+    } } }
+  } });
+  assert.equal(h.bridge.externalApproval("task", "turn"), null);
+  for (const [i, [method, kind]] of [["item/commandExecution/requestApproval", "command"],
+    ["item/fileChange/requestApproval", "file_change"], ["item/permissions/requestApproval", "permissions"],
+    ["mcpServer/elicitation/request", "computer_use"]].entries()) {
+    h.snapshot([{ id: 100 + i, method, params: { threadId: "task", turnId: "turn",
+      command: "private command", reason: "private reason", _meta: { connector_id: "computer-use" } } }], i + 2);
+    assert.equal(h.bridge.externalApproval("task", "turn")?.kind, kind);
+    assert.equal(h.bridge.externalApproval("task", "other-turn"), null);
+    assert.equal(h.bridge.externalApproval("unrelated-task", "turn"), undefined);
+    assert.doesNotMatch(JSON.stringify(h.bridge.states.get("task")), /private command|private reason/);
+  }
+  h.snapshot([], 6);
+  assert.equal(h.bridge.externalApproval("task", "turn"), null);
+  assert.equal(h.pending.length, 0, "Observing approvals must not submit answers or decisions");
+  assert.equal(h.sent.length, 0);
+  h.bridge.close();
+});
+
+test("native approval patches keep routing metadata, clear resolutions and reject stale or unauthenticated updates", async () => {
+  const h = harness(); await h.bridge.update(["task"], "token", "epoch");
+  const approval = { id: 8, method: "item/commandExecution/requestApproval", params: {
+    threadId: "task", turnId: "turn", command: "private command"
+  } };
+  h.snapshot([], 1);
+  h.emit({ type: "snapshot", revision: 2, conversationState: { requests: [approval] } }, { sourceClientId: "wrong-owner" });
+  assert.equal(h.bridge.externalApproval("task", "turn"), null);
+  h.emit({ type: "patches", baseRevision: 1, revision: 2, patches: [
+    { op: "add", path: ["requests", 0], value: approval }
+  ] });
+  assert.equal(h.bridge.externalApproval("task", "turn")?.kind, "command");
+  h.emit({ type: "patches", baseRevision: 2, revision: 3, patches: [
+    { op: "replace", path: ["requests", 0, "params", "turnId"], value: "next-turn" }
+  ] });
+  assert.equal(h.bridge.externalApproval("task", "turn"), null);
+  h.emit({ type: "patches", baseRevision: 3, revision: 4, patches: [
+    { op: "remove", path: ["requests", 0] }
+  ] });
+  h.snapshot([approval], 2); // Out-of-order snapshots cannot resurrect an approval.
+  assert.equal(h.bridge.externalApproval("task", "next-turn"), null);
+  h.emit({ type: "patches", baseRevision: 20, revision: 21, patches: [] });
+  assert.equal(h.bridge.externalApproval("task", "turn"), undefined);
+  h.bridge.close();
+});
+
+test("private approval-input patches do not reset the stream or replay the human alert", async () => {
+  const h = harness(); await h.bridge.update(["task"], "token", "epoch");
+  h.snapshot([{ id: 8, method: "item/commandExecution/requestApproval", params: {
+    threadId: "task", turnId: "turn", commandActions: [{ command: "private command" }]
+  } }]);
+  const first = h.bridge.externalApproval("task", "turn");
+  const follows = h.follows.length;
+  h.emit({ type: "patches", baseRevision: 1, revision: 2, patches: [
+    { op: "replace", path: ["requests", 0, "params", "commandActions", 0, "command"], value: "private update" },
+    { op: "replace", path: ["requests", 0, "params", "_meta", "private"], value: "private metadata" }
+  ] });
+  assert.equal(h.bridge.states.get("task").revision, 2);
+  assert.deepEqual(h.bridge.externalApproval("task", "turn"), first);
+  assert.equal(h.follows.length, follows);
+  assert.doesNotMatch(JSON.stringify(h.bridge.states.get("task")), /private command|private update|private metadata/);
+  h.bridge.close();
+});
