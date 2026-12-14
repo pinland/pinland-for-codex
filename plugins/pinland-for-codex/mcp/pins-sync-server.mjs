@@ -12,6 +12,9 @@ import {
   boundLiveProgress,
   boundLiveTurn,
   boundRecentMessages,
+  extractLiveTurn,
+  latestTurnListParams,
+  recentItemsListParams,
   recentTurnsListParams,
   truncateUTF8
 } from "./recent-history.mjs";
@@ -48,8 +51,13 @@ import { CodexExecutableResolver } from "./codex-executable.mjs";
 import { PluginUpdateSync, pluginIdentity } from "./plugin-update.mjs";
 import { PluginUpdateJournal } from "./plugin-update-journal.mjs";
 import { installedPluginForHandoff, startInstalledCompanion } from "./plugin-handoff.mjs";
-import { AccountUsageSync } from "./account-usage.mjs";
+import { AccountUsageSync, PinnedThreadUsageSync } from "./account-usage.mjs";
+import { CodexDailyUsageSync } from "./daily-usage.mjs";
 import { DesktopQuestionBridge } from "./desktop-question-bridge.mjs";
+import { OwnedQuestionBridge } from "./owned-question-bridge.mjs";
+import { asyncQuestionHistoryFromRows } from "./desktop-async-questions.mjs";
+import { normalizeInstructionCommand } from "./outbound-instructions.mjs";
+import { DesktopAttention, DESKTOP_ATTENTION_PATH, readDesktopAttention } from "./desktop-thread-attention.mjs";
 import {
   desktopToolsPipeForInvocation,
   detachedDaemonEnvironment
@@ -110,7 +118,26 @@ let ownsDaemonLease = false;
 let syncLoopPromise;
 let activeAppServer;
 const codexExecutable = new CodexExecutableResolver();
-const desktopQuestions = new DesktopQuestionBridge({ bridgeRequest });
+const desktopQuestions = new DesktopQuestionBridge({
+  bridgeRequest,
+  async readAsyncHistory(sessionID) {
+    const client = activeAppServer;
+    const turn = extractLiveTurn(await client.request("thread/turns/list", latestTurnListParams(sessionID)));
+    if (!turn) return {};
+    const page = await client.request("thread/items/list", {
+      ...recentItemsListParams(sessionID, undefined, 128), turnId: turn.turn_id
+    });
+    return asyncQuestionHistoryFromRows(turn, page.data);
+  },
+  async sendAsyncReply(command, token) {
+    const normalized = normalizeInstructionCommand(command);
+    if (!normalized) return { accepted: false, error_code: "request_failed" };
+    const { result } = await dispatchInstructionWithDesktopProvider(
+      normalized, token, new InstructionCommandLedger(dataDir)
+    );
+    return result;
+  }
+});
 let lastWakeAt = 0;
 let daemonStartedAt = Date.now();
 let lastDesktopSeenAt = 0;
@@ -386,7 +413,7 @@ function startDaemonLeaseHeartbeat() {
   checkDaemonLifetime();
 }
 
-function bridgeRequest(requestPath, token, body, timeout = 1_200) {
+function bridgeRequest(requestPath, token, body, timeout = 1_200, signal, port = BRIDGE_PORT) {
   return new Promise((resolve) => {
     const payload = Buffer.from(JSON.stringify(body));
     let settled = false;
@@ -395,11 +422,13 @@ function bridgeRequest(requestPath, token, body, timeout = 1_200) {
       settled = true;
       resolve(result);
     };
+    const unavailable = () => finish({ status: 0 });
     const request = http.request({
       host: BRIDGE_HOST,
-      port: BRIDGE_PORT,
+      port,
       path: requestPath,
       method: "POST",
+      signal,
       headers: {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
@@ -408,11 +437,13 @@ function bridgeRequest(requestPath, token, body, timeout = 1_200) {
     }, (response) => {
       const chunks = [];
       let byteCount = 0;
+      response.once("error", unavailable);
+      response.once("close", () => { if (!response.complete) unavailable(); });
       response.on("data", (chunk) => {
         byteCount += chunk.length;
         if (byteCount > MAX_BRIDGE_RESPONSE_BYTES) {
+          unavailable();
           response.destroy();
-          finish({ status: 0 });
           return;
         }
         chunks.push(chunk);
@@ -435,11 +466,16 @@ function bridgeRequest(requestPath, token, body, timeout = 1_200) {
         const rawRecovery = response.headers["x-pinland-recovery-epoch"];
         const recoveryEpoch = typeof rawRecovery === "string" && BRIDGE_EPOCH_PATTERN.test(rawRecovery)
           ? rawRecovery.toLowerCase() : undefined;
-        finish({ status: response.statusCode ?? 0, json, bridgeEpoch, recoveryEpoch });
+        finish({ status: response.statusCode ?? 0, json, bridgeEpoch, recoveryEpoch,
+          performanceEnabled: response.headers["x-pinland-performance-enabled"] === "1",
+          dailyUsageEnabled: response.headers["x-pinland-codex-daily-usage-enabled"] === "1" });
       });
     });
-    request.setTimeout(timeout, () => request.destroy());
-    request.on("error", () => finish({ status: 0 }));
+    request.setTimeout(timeout, () => {
+      unavailable();
+      request.destroy();
+    });
+    request.on("error", unavailable);
     request.end(payload);
   });
 }
@@ -492,7 +528,7 @@ async function dispatchDirectInstruction(command) {
       instructionLedger
     ),
     () => dispatchInstructionWithTemporaryOwner(
-      () => createAppServerClient(token, "pinland-instruction-owner"),
+      () => createAppServerClient(token, "pinland-instruction-owner", command.session_id),
       command,
       instructionLedger,
       { ownerCapacity: instructionOwnerCapacity }
@@ -524,7 +560,8 @@ function acquireDesktopInstructionProvider() {
         tokenProvider: () => fs.existsSync(pairedPath)
           ? readOrCreateBridgeToken()
           : undefined,
-        dispatch: (providerCommand) => channel.dispatch(providerCommand)
+        dispatch: (providerCommand) => channel.dispatch(providerCommand),
+        readAttention: (sessionIDs, signal) => readDesktopAttention(channel, sessionIDs, signal)
       })
     });
   }
@@ -880,13 +917,18 @@ async function readPinnedSessions(
   return boundedPinnedSessions(sessionsWithExternalApprovals);
 }
 
-async function createAppServerClient(token, clientName = "pinland") {
+async function createAppServerClient(token, clientName = "pinland", ownedSessionID) {
   const executable = await codexExecutable.resolve();
   if (!executable) throw new Error("Codex executable is unavailable");
   const client = new CodexAppServerClient(
     executable,
     (approval) => forwardApprovalToBridge(token, approval),
-    { clientName }
+    {
+      clientName,
+      questionBridge: ownedSessionID ? new OwnedQuestionBridge(ownedSessionID,
+        (route, body, timeout, signal) => bridgeRequest(route, token, body, timeout, signal)
+      ) : undefined
+    }
   );
   try {
     await client.start();
@@ -901,11 +943,18 @@ async function runSyncLoop() {
   let sourceID = readOrCreateSourceID();
   let restartDelay = 1_000;
   const recentMessagesCache = new Map();
+  const questionHistoryCache = new WeakMap();
   const currentTitlesCache = new Map();
   const currentTitleIndex = new CurrentTitleIndex();
   const legacyHistoryTracker = new LegacyHistoryTailTracker();
+  const desktopAttention = new DesktopAttention((sessionIDs, token) =>
+    bridgeRequest(DESKTOP_ATTENTION_PATH, token, { session_ids: sessionIDs },
+      4_000, undefined, DESKTOP_INSTRUCTION_PROVIDER_PORT)
+  );
   const externalApprovalTracker = new ExternalApprovalSnapshotTracker({
-    nativeApproval: (sessionID, turnID) => desktopQuestions.externalApproval(sessionID, turnID)
+    nativeApproval: (sessionID, turnID) => desktopQuestions.externalApproval(sessionID, turnID),
+    desktopAttention: (sessionID) => desktopQuestions.hasSnapshot(sessionID)
+      ? undefined : desktopAttention.marker(sessionID)
   });
   const snapshotSyncState = new NativePinSnapshotSyncState(nextRevision);
   const ownsSync = () => isLeader && !shuttingDown && currentLeaderOwner()?.token === ownerToken;
@@ -914,6 +963,8 @@ async function runSyncLoop() {
     ? bridgeRequest(route, token, { ...body, ...producer }) : Promise.resolve({ status: 409 });
   const diagnostics = new SyncDiagnosticsReporter(syncRequest);
   const accountUsage = new AccountUsageSync();
+  const dailyUsage = new CodexDailyUsageSync();
+  const pinnedThreadUsage = new PinnedThreadUsageSync();
   const pluginUpdate = new PluginUpdateSync({ identity: runningPluginIdentity,
     protocolVersion: DAEMON_PROTOCOL_VERSION, runtimeID: ownerToken, isOwner: ownsSync,
     hasOwnedTasks: () => instructionOwnerCapacity.activeCount > 0,
@@ -927,13 +978,20 @@ async function runSyncLoop() {
     try {
       const token = await ensurePaired();
       if (!token) {
+        dailyUsage.refresh(syncRequest, undefined, undefined, false);
         desktopQuestions.close();
+        desktopAttention.reset();
         pairedToken = undefined;
         await sleep(2_000);
         continue;
       }
       pairedToken = token;
       const bridgeObservation = await bridgeRequest("/v1/health", token, {});
+      dailyUsage.refresh(syncRequest, token, bridgeObservation.bridgeEpoch,
+        bridgeObservation.status === 204 && bridgeObservation.dailyUsageEnabled);
+      if (desktopAttention.epoch !== bridgeObservation.bridgeEpoch || desktopAttention.token !== token) {
+        desktopAttention.reset();
+      }
       if (bridgeObservation.recoveryEpoch && recoveryEpoch !== bridgeObservation.recoveryEpoch) {
         codexExecutable.reset();
         if (recoveryEpoch) {
@@ -1015,14 +1073,35 @@ async function runSyncLoop() {
         const status = await diagnostics.report(token, sourceID, { revision: acknowledgedRevision });
         if (status === 409) snapshotSyncState.rejectAsStale();
       }
+      pinnedThreadUsage.refresh(activeAppServer, syncRequest, token, reportEpoch, sessions,
+        bridgeObservation.status === 204 && bridgeObservation.performanceEnabled && !snapshotSyncState.pendingSnapshot);
       if (bridgeObservation.status === 204 && !snapshotSyncState.pendingSnapshot) {
-        void desktopQuestions.update(sessions.map(session => session.session_id), token, bridgeObservation.bridgeEpoch);
+        const sessionIDs = sessions.map(session => session.session_id);
+        void desktopQuestions.update(sessionIDs, token, bridgeObservation.bridgeEpoch);
+        void desktopAttention.update(sessionIDs.filter(id => !desktopQuestions.hasSnapshot(id)),
+          token, bridgeObservation.bridgeEpoch);
+        const history = new Map();
+        for (const id of sessionIDs) {
+          const entry = recentMessagesCache.get(id);
+          if (entry?.source === "items" && entry.liveTurn) {
+            let turns = questionHistoryCache.get(entry);
+            if (!turns) {
+              turns = asyncQuestionHistoryFromRows(entry.liveTurn, entry.publicItemRows);
+              questionHistoryCache.set(entry, turns);
+            }
+            history.set(id, turns);
+          }
+        }
+        desktopQuestions.updateFromHistory(history, token, bridgeObservation.bridgeEpoch,
+          desktopAttention.isAvailable);
       } else {
         desktopQuestions.close();
+        desktopAttention.reset();
       }
       await sleep(POLL_INTERVAL_MS);
     } catch (error) {
       desktopQuestions.close();
+      desktopAttention.reset();
       if (pairedToken) {
         if (!activeAppServer || activeAppServer.closed) {
           pluginUpdate.setHost(codexExecutable.report(error.message === "Codex executable is unavailable"
@@ -1037,6 +1116,7 @@ async function runSyncLoop() {
       restartDelay = Math.min(restartDelay * 2, 15_000);
     }
   }
+  dailyUsage.refresh(syncRequest, undefined, undefined, false);
 }
 
 function currentLeaderOwner() {

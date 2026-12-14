@@ -12,13 +12,13 @@ const command = {
   prompt: "Send exactly once"
 };
 
-function request(address, { authorization = token, body = command } = {}) {
+function request(address, { authorization = token, body = command, route = "/v1/instructions/send" } = {}) {
   const payload = Buffer.from(JSON.stringify(body));
   return new Promise((resolve, reject) => {
     const outgoing = http.request({
       host: "127.0.0.1",
       port: address.port,
-      path: "/v1/instructions/send",
+      path: route,
       method: "POST",
       headers: {
         Authorization: `Bearer ${authorization}`,
@@ -37,6 +37,24 @@ function request(address, { authorization = token, body = command } = {}) {
     outgoing.end(payload);
   });
 }
+
+test("the attention endpoint authenticates read-only lookups without dispatching a message", async () => {
+  const endpoint = createDirectInstructionServer({
+    port: 0, tokenProvider: () => token,
+    dispatch: () => { assert.fail("Read-only attention must not send a message"); },
+    readAttention: async ids => ids.map(session_id => ({ session_id, turn_id: "turn", kind: "user_input" }))
+  });
+  const address = await endpoint.start();
+  const route = "/v1/threads/attention";
+  const body = { session_ids: [command.session_id] };
+  try {
+    assert.equal((await request(address, { route, body, authorization: "b".repeat(64) })).status, 401);
+    assert.equal((await request(address, { route, body: { session_ids: [] } })).status, 400);
+    assert.deepEqual((await request(address, { route, body })).json, {
+      schema_version: 1, sessions: [{ session_id: command.session_id, turn_id: "turn", kind: "user_input" }]
+    });
+  } finally { await endpoint.close(); }
+});
 
 test("one authenticated HTTP request dispatches exactly one Codex message", async () => {
   const calls = [];

@@ -96,6 +96,7 @@ export class InstructionCommandLedger {
   constructor(dataDir, options = {}) {
     this.dataDir = dataDir;
     this.filePath = path.join(dataDir, "instruction-command-ledger.json");
+    this.receiptsDirectory = path.join(dataDir, "instruction-command-receipts");
     this.lockPath = path.join(dataDir, "instruction-command-ledger.lock");
     this.maxEntries = Number.isSafeInteger(options.maxEntries)
       && options.maxEntries > 0
@@ -158,14 +159,16 @@ export class InstructionCommandLedger {
   }
 
   resultFor(commandID) {
-    if (this.loadFailed) {
+    try {
+      if (this.loadFailed) throw new Error("instruction ledger is unavailable");
+      return replayResult(
+        this.readEntry(commandID).entry,
+        this.now(),
+        this.acceptedTombstoneTTLMilliseconds
+      );
+    } catch {
       return { accepted: false, error_code: "delivery_uncertain" };
     }
-    return replayResult(
-      this.entries.get(commandID),
-      this.now(),
-      this.acceptedTombstoneTTLMilliseconds
-    );
   }
 
   beginDispatch(commandID) {
@@ -174,19 +177,23 @@ export class InstructionCommandLedger {
         return { accepted: false, error_code: "delivery_uncertain" };
       }
       this.pruneExpiredAcceptedTombstones();
+      let stored;
+      try {
+        stored = this.readEntry(commandID);
+      } catch {
+        return { accepted: false, error_code: "delivery_uncertain" };
+      }
       const existing = replayResult(
-        this.entries.get(commandID),
+        stored.entry,
         this.now(),
         this.acceptedTombstoneTTLMilliseconds
       );
       if (existing) return existing;
-      this.makeCapacityFor(commandID);
-      this.entries.set(commandID, {
+      this.writeEntry({
         command_id: commandID,
         state: "dispatching",
         updated_at_ms: this.now()
-      });
-      this.persist();
+      }, stored.file);
       return undefined;
     });
   }
@@ -196,10 +203,9 @@ export class InstructionCommandLedger {
       if (this.loadFailed) {
         throw new Error("instruction ledger is unavailable");
       }
-      const existing = this.entries.get(commandID);
-      if (existing?.state !== "dispatching") return false;
-      this.entries.delete(commandID);
-      this.persist();
+      const { entry, file } = this.readEntry(commandID);
+      if (entry?.state !== "dispatching") return false;
+      this.removeEntry(commandID, file);
       return true;
     });
   }
@@ -208,7 +214,7 @@ export class InstructionCommandLedger {
     this.withExclusiveMutation(() => {
       if (this.loadFailed) throw new Error("instruction ledger is unavailable");
       this.pruneExpiredAcceptedTombstones();
-      this.makeCapacityFor(commandID);
+      const { file } = this.readEntry(commandID);
       let entry;
       if (result?.accepted === true) {
         entry = {
@@ -230,15 +236,15 @@ export class InstructionCommandLedger {
           error_code: safeFailureCode(result?.error_code)
         };
       }
-      this.entries.set(commandID, entry);
-      this.persist();
+      this.writeEntry(entry, file);
     });
   }
 
   acknowledge(commandID) {
     this.withExclusiveMutation(() => {
-      if (this.loadFailed || !this.entries.has(commandID)) return;
-      const previous = this.entries.get(commandID);
+      if (this.loadFailed) return;
+      const { entry: previous, file } = this.readEntry(commandID);
+      if (!previous) return;
       if (previous.state === "dispatching" || previous.state === "uncertain") {
         // An HTTP ack only confirms that Pinland heard "outcome unknown". Keep
         // the tombstone so a manual retry with the same command id cannot send
@@ -249,15 +255,14 @@ export class InstructionCommandLedger {
         // 204 confirms only that the current Pinland process handled the ack.
         // Keep an acknowledged tombstone so a preferences rollback or stale
         // claim after restart replays accepted instead of starting a new turn.
-        this.entries.set(commandID, {
+        this.writeEntry({
           ...previous,
           acknowledged_at_ms: previous.acknowledged_at_ms ?? this.now()
-        });
+        }, file);
       } else {
         // Definite failures never started a turn and may be retried safely.
-        this.entries.delete(commandID);
+        this.removeEntry(commandID, file);
       }
-      this.persist();
     });
   }
 
@@ -274,9 +279,8 @@ export class InstructionCommandLedger {
     }
   }
 
-  makeCapacityFor(commandID) {
-    if (this.entries.has(commandID)) return;
-    if (this.entries.size < this.maxEntries) return;
+  makeCapacity() {
+    if (this.entries.size < this.maxEntries) return true;
     const acknowledgedAccepted = [...this.entries.values()]
       .filter((entry) => entry.state === "accepted"
         && Number.isSafeInteger(entry.acknowledged_at_ms))
@@ -284,8 +288,55 @@ export class InstructionCommandLedger {
     while (this.entries.size >= this.maxEntries && acknowledgedAccepted.length) {
       this.entries.delete(acknowledgedAccepted.shift().command_id);
     }
-    if (this.entries.size >= this.maxEntries) {
-      throw new Error("instruction ledger capacity reached");
+    return this.entries.size < this.maxEntries;
+  }
+
+  receiptPath(commandID) {
+    if (typeof commandID !== "string" || !COMMAND_ID_PATTERN.test(commandID)) {
+      throw new Error("invalid instruction command ID");
+    }
+    // Preserve the original case-sensitive IDs even on a case-insensitive volume.
+    const filename = Buffer.from(commandID, "ascii").toString("hex");
+    return path.join(this.receiptsDirectory, `${filename}.json`);
+  }
+
+  readEntry(commandID) {
+    const primary = this.entries.get(commandID);
+    if (primary) return { entry: primary, file: this.filePath };
+    const file = this.receiptPath(commandID);
+    try {
+      const stats = fs.lstatSync(file);
+      if (!stats.isFile() || stats.size > MAX_LEDGER_BYTES) {
+        throw new Error("invalid instruction receipt");
+      }
+      const entry = normalizeEntry(JSON.parse(fs.readFileSync(file, "utf8")));
+      if (entry?.command_id !== commandID) throw new Error("invalid instruction receipt");
+      return { entry, file };
+    } catch (error) {
+      if (error?.code === "ENOENT") return {};
+      throw error;
+    }
+  }
+
+  writeEntry(entry, file) {
+    // Once the legacy ledger fills, reserve each new ID separately. Existing
+    // receipts keep replaying forever unless their original ack policy allows
+    // removal. The same lock covers both locations, including reservations.
+    const destination = file ?? (this.makeCapacity() ? this.filePath : this.receiptPath(entry.command_id));
+    if (destination === this.filePath) {
+      this.entries.set(entry.command_id, entry);
+      this.persist();
+    } else {
+      this.persistFile(destination, JSON.stringify(entry));
+    }
+  }
+
+  removeEntry(commandID, file) {
+    if (file === this.filePath) {
+      this.entries.delete(commandID);
+      this.persist();
+    } else {
+      fs.unlinkSync(file);
     }
   }
 
@@ -382,16 +433,21 @@ export class InstructionCommandLedger {
   }
 
   persist() {
-    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const serialized = JSON.stringify({
       schema_version: LEDGER_SCHEMA_VERSION,
       entries: [...this.entries.values()]
     });
+    this.persistFile(this.filePath, serialized);
+  }
+
+  persistFile(file, serialized) {
     if (Buffer.byteLength(serialized, "utf8") > MAX_LEDGER_BYTES) {
       throw new Error("instruction ledger size limit reached");
     }
 
-    const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
+    const directory = path.dirname(file);
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const temporaryPath = `${file}.${process.pid}.${randomUUID()}.tmp`;
     let descriptor;
     try {
       descriptor = fs.openSync(temporaryPath, "wx", 0o600);
@@ -399,9 +455,9 @@ export class InstructionCommandLedger {
       fs.fsyncSync(descriptor);
       fs.closeSync(descriptor);
       descriptor = undefined;
-      fs.renameSync(temporaryPath, this.filePath);
+      fs.renameSync(temporaryPath, file);
       try {
-        const directoryDescriptor = fs.openSync(this.dataDir, "r");
+        const directoryDescriptor = fs.openSync(directory, "r");
         try {
           fs.fsyncSync(directoryDescriptor);
         } finally {

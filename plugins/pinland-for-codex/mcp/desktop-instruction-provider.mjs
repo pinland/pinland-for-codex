@@ -71,6 +71,10 @@ export function requestDesktopInstructionProvider(
     }, (response) => {
       const chunks = [];
       let byteCount = 0;
+      // The command may already have been admitted once a response starts.
+      const incomplete = () => finish(uncertainResult());
+      response.once("error", incomplete);
+      response.once("close", () => { if (!response.complete) incomplete(); });
       response.on("data", (chunk) => {
         byteCount += chunk.length;
         if (byteCount <= 64 * 1_024) chunks.push(chunk);
@@ -97,6 +101,7 @@ export function requestDesktopInstructionProvider(
       });
     });
     outgoing.setTimeout(timeoutMilliseconds, () => {
+      finish(uncertainResult());
       const error = Object.assign(new Error("Desktop provider timed out"), {
         code: "ETIMEDOUT"
       });

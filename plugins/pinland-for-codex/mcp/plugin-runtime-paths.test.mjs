@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync, utimesSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 
@@ -93,4 +92,79 @@ test("MCP launcher survives an old cached cwd and root", () => {
 test("MCP accepts the host-provided Codex Desktop task-messaging pipe", () => {
   const server = mcpConfig.mcpServers.pinland;
   assert.equal(server.env_vars.includes("CODEX_APP_TOOLS_PIPE_PATH"), true);
+});
+
+function launcherFixture(t) {
+  const root = mkdtempSync(path.join(tmpdir(), "pinland-node-launch-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "checkout");
+  const cwd = path.join(workspace, "subdirectory");
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(path.join(workspace, ".git"));
+  const program = path.join(root, "server fixture.mjs");
+  writeFileSync(program, `import { readFileSync } from "node:fs";
+console.log(JSON.stringify({
+  runtime: process.env.PINLAND_TEST_RUNTIME,
+  args: process.argv.slice(2),
+  input: readFileSync(0, "utf8")
+}));`);
+  function launcher(env) {
+    return spawnSync(path.join(pluginRoot, "scripts/launch-pinland-mcp"), [program, "--example", "two words"], {
+      cwd,
+      input: "original stdin",
+      encoding: "utf8",
+      timeout: 5_000,
+      env: { HOME: root, XDG_CACHE_HOME: path.join(root, "cache"), PINLAND_TEST_NODE_BINARY: process.execPath, ...env }
+    });
+  }
+  function runtime(directory, name) {
+    mkdirSync(directory, { recursive: true });
+    const executable = path.join(directory, "node");
+    writeFileSync(executable, `#!/bin/sh\nexport PINLAND_TEST_RUNTIME=${name}\nexec "$PINLAND_TEST_NODE_BINARY" "$@"\n`, { mode: 0o700 });
+    return executable;
+  }
+  return { root, workspace, cwd, launcher, runtime };
+}
+
+test("launcher prefers a compatible host-provided runtime and passes arguments and stdin through", t => {
+  const { root, launcher, runtime } = launcherFixture(t);
+  const hostNode = runtime(path.join(root, "changed host layout"), "host");
+  const pathNode = runtime(path.join(root, "system node"), "path");
+  const result = launcher({ CODEX_MCP_NODE_PATH: hostNode, PATH: path.dirname(pathNode) });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { runtime: "host", args: ["--example", "two words"], input: "original stdin" });
+});
+
+test("launcher continues through PATH after moved host paths and an incompatible Node", t => {
+  const { root, launcher, runtime } = launcherFixture(t);
+  const oldDirectory = path.join(root, "old runtime");
+  mkdirSync(oldDirectory);
+  writeFileSync(path.join(oldDirectory, "node"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  const pathNode = runtime(path.join(root, "current runtime"), "path");
+  const result = launcher({
+    CODEX_MCP_NODE_PATH: path.join(root, "removed", "node"),
+    CODEX_ELECTRON_RESOURCES_PATH: path.join(root, "old bundle"),
+    PATH: [oldDirectory, path.dirname(pathNode)].join(path.delimiter)
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { runtime: "path", args: ["--example", "two words"], input: "original stdin" });
+});
+
+test("PATH fallback skips relative and checkout-local runtimes, including symlink targets", t => {
+  const { root, workspace, cwd, launcher, runtime } = launcherFixture(t);
+  const trace = path.join(root, "unsafe-runtime-invoked");
+  const projectNode = path.join(workspace, "node");
+  writeFileSync(projectNode, '#!/bin/sh\n: > "$PINLAND_TEST_TRACE"\nexit 1\n', { mode: 0o700 });
+  symlinkSync(projectNode, path.join(cwd, "node"));
+  const linkedDirectory = path.join(root, "linked runtime");
+  mkdirSync(linkedDirectory);
+  symlinkSync(projectNode, path.join(linkedDirectory, "node"));
+  const pathNode = runtime(path.join(root, "trusted runtime"), "path");
+  const result = launcher({
+    PATH: [".", workspace, linkedDirectory, path.dirname(pathNode)].join(path.delimiter),
+    PINLAND_TEST_TRACE: trace
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).runtime, "path");
+  assert.equal(existsSync(trace), false);
 });

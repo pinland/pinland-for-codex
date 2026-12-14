@@ -128,22 +128,46 @@ test("an acknowledged definite failure is removed and remains safely retryable",
     accepted: false,
     error_code: "invalid_payload"
   });
-  assert.throws(() => ledger.recordResult(
-    "e3b0c442-98fc-4c14-9afb-f4c8996fb924",
-    { accepted: true }
-  ));
-
   ledger.acknowledge(command.command_id);
-  ledger.recordResult(
-    "e3b0c442-98fc-4c14-9afb-f4c8996fb924",
-    { accepted: true }
-  );
+  assert.equal(ledger.resultFor(command.command_id), undefined);
+  ledger.recordResult(secondCommandID, { accepted: true });
   assert.deepEqual(
     new InstructionCommandLedger(directory, { maxEntries: 1 }).resultFor(
-      "e3b0c442-98fc-4c14-9afb-f4c8996fb924"
+      secondCommandID
     ),
     { accepted: true }
   );
+});
+
+test("a full version-1 ledger accepts new IDs and preserves old and new receipts after restart", (t) => {
+  const directory = temporaryLedgerDirectory(t);
+  const ledger = new InstructionCommandLedger(directory);
+  const legacyID = (index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+  const entries = Array.from({ length: 1_024 }, (_, index) => ({
+    command_id: legacyID(index), state: index % 2 ? "uncertain" : "accepted", updated_at_ms: 10
+  }));
+  const original = JSON.stringify({ schema_version: 1, entries });
+  fs.writeFileSync(ledger.filePath, original);
+
+  assert.equal(ledger.beginDispatch(command.command_id), undefined);
+  const secondWriter = new InstructionCommandLedger(directory);
+  assert.deepEqual(secondWriter.beginDispatch(command.command_id), {
+    accepted: false, error_code: "delivery_uncertain"
+  });
+  secondWriter.recordResult(command.command_id, { accepted: true });
+  assert.equal(ledger.beginDispatch(secondCommandID), undefined);
+  assert.equal(ledger.releaseDispatch(secondCommandID), true);
+  assert.equal(secondWriter.beginDispatch(secondCommandID), undefined);
+  secondWriter.recordResult(secondCommandID, { accepted: false, error_code: "delivery_uncertain" });
+
+  const restarted = new InstructionCommandLedger(directory);
+  for (const id of [legacyID(0), command.command_id]) {
+    assert.deepEqual(restarted.beginDispatch(id), { accepted: true });
+  }
+  for (const id of [legacyID(1), secondCommandID]) {
+    assert.deepEqual(restarted.beginDispatch(id), { accepted: false, error_code: "delivery_uncertain" });
+  }
+  assert.equal(fs.readFileSync(ledger.filePath, "utf8"), original);
 });
 
 test("acknowledged accepted tombstones expire and are capacity bounded", (t) => {

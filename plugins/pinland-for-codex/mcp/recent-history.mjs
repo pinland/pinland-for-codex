@@ -21,8 +21,6 @@ const DEFAULT_LEGACY_ACTIVE_REFRESH_STEP_MS = 2_500;
 const DEFAULT_ITEMS_PAGE_SIZE = 64;
 const DEFAULT_MAX_ITEMS_SCAN = 256;
 const DEFAULT_MAX_PUBLIC_ITEM_ROWS = 128;
-const MAX_CODEX_DELEGATION_BYTES = 20 * 1_024;
-const CODEX_DELEGATION_PATTERN = /^\s*<codex_delegation>\s*<source_thread_id>([^<>\r\n]+)<\/source_thread_id>\s*<input>([\s\S]+)<\/input>\s*<\/codex_delegation>\s*$/;
 const ALLOWED_LIVE_TURN_STATUSES = new Set([
   "inProgress",
   "completed",
@@ -92,19 +90,10 @@ function textFromUserMessage(item) {
 }
 
 export function textFromCodexDelegation(item) {
-  if (item?.type !== "functionCallOutput"
-      || item.namespace !== "codex_app"
-      || item.name !== "send_message_to_thread"
-      || typeof item.output !== "string"
-      || Buffer.byteLength(item.output, "utf8") > MAX_CODEX_DELEGATION_BYTES) {
-    return "";
-  }
-  const match = CODEX_DELEGATION_PATTERN.exec(item.output);
-  if (!match) return "";
-  const sourceThreadID = cleanText(match[1]);
-  const input = cleanText(match[2]);
-  if (!/^[\p{L}\p{N}_.:-]{1,256}$/u.test(sourceThreadID) || !input) return "";
-  return input;
+  const delegation = codexDelegation(item);
+  if (!delegation) return "";
+  const answers = parseAsyncQuestionReply([{ type: "text", text: decodedDelegationInput(delegation.input) }]);
+  return answers ? answers.map(answer => answer.answer).join("\n\n") : delegation.input;
 }
 
 function appendDistinctMessage(messages, seen, message) {
@@ -795,3 +784,4 @@ export async function attachRecentMessages(sessions, cache, fetchTurns, {
   });
 }
 import { parseAsyncQuestionReply } from "./desktop-async-questions.mjs";
+import { codexDelegation, decodedDelegationInput } from "./codex-delegation.mjs";

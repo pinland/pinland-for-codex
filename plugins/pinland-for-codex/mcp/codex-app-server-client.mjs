@@ -36,6 +36,7 @@ export class CodexAppServerClient {
   constructor(executable, approvalRequestHandler, options = {}) {
     this.executable = executable;
     this.approvalRequestHandler = approvalRequestHandler;
+    this.questionBridge = options.questionBridge;
     this.spawnProcess = typeof options.spawnProcess === "function"
       ? options.spawnProcess
       : spawn;
@@ -90,6 +91,7 @@ export class CodexAppServerClient {
   }
 
   handleLine(line) {
+    if (this.closed) return;
     let message;
     try {
       message = JSON.parse(line);
@@ -101,10 +103,12 @@ export class CodexAppServerClient {
       return;
     }
     if (typeof message.method === "string") {
+      const reply = (result) => this.writeServerRequestReply(result);
+      if (this.questionBridge?.receiveRequest(message, reply)) return;
       const scheduled = scheduleApprovalServerRequestReply(
         message,
         this.approvalRequestHandler,
-        (reply) => this.writeServerRequestReply(reply)
+        reply
       );
       if (!scheduled) {
         this.writeServerRequestReply(fallbackServerRequestReply(message));
@@ -125,6 +129,7 @@ export class CodexAppServerClient {
   }
 
   handleNotification(message) {
+    this.questionBridge?.receiveNotification(message);
     const identity = turnEventIdentity(message);
     if (!identity) return;
     if (message.method === "turn/started") {
@@ -223,6 +228,7 @@ export class CodexAppServerClient {
   failTransport(reason) {
     if (this.closed) return;
     this.closed = true;
+    this.questionBridge?.close();
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(reason);

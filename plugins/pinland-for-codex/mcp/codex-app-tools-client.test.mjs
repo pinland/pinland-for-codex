@@ -39,6 +39,7 @@ test("the Codex host pipe and tool call are strictly scoped to the target task",
       prompt: command.prompt,
       hostId: "local"
     },
+    callerSource: "codex",
     callId: `pinland-command-${command.command_id}`,
     namespace: "codex_app",
     threadId: command.session_id,

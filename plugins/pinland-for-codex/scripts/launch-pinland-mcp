@@ -6,22 +6,62 @@ if [ "$#" -lt 1 ]; then
   exit 64
 fi
 
-cache_root=${XDG_CACHE_HOME:-${HOME:-}/.cache}
-codex_resources=
-case "${CODEX_CLI_PATH:-}" in
-  */*) codex_resources=${CODEX_CLI_PATH%/*} ;;
-esac
-
-for candidate in \
-  "${CODEX_MCP_NODE_PATH:-}" \
-  "${CODEX_ELECTRON_RESOURCES_PATH:-}/cua_node/bin/node" \
-  "$codex_resources/cua_node/bin/node" \
-  "$cache_root/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node"
-do
-  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-    exec "$candidate" "$@"
+try_node() {
+  node_runtime=$1
+  shift
+  case "$node_runtime" in /*) ;; *) return 0 ;; esac
+  if [ -f "$node_runtime" ] && [ -x "$node_runtime" ] &&
+    "$node_runtime" -e '
+      if (!process.versions.node || typeof structuredClone !== "function" ||
+          typeof Array.prototype.toReversed !== "function") process.exit(1)
+    ' </dev/null >/dev/null 2>&1
+  then
+    exec "$node_runtime" "$@"
   fi
+}
+
+try_node "${CODEX_MCP_NODE_PATH:-}" "$@"
+if [ -n "${CODEX_ELECTRON_RESOURCES_PATH:-}" ]; then
+  try_node "$CODEX_ELECTRON_RESOURCES_PATH/cua_node/bin/node" "$@"
+fi
+case "${CODEX_CLI_PATH:-}" in
+  /*/*) try_node "${CODEX_CLI_PATH%/*}/cua_node/bin/node" "$@" ;;
+esac
+cache_root=${XDG_CACHE_HOME:-${HOME:-}/.cache}
+try_node "$cache_root/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node" "$@"
+
+# Hooks can run inside a task's checkout. Use only absolute PATH entries
+# outside it, including after resolving directory and executable symlinks.
+workspace=$(/bin/pwd -P)
+user_home=$(/usr/bin/readlink -f "${HOME:-/}" 2>/dev/null || printf '%s' "${HOME:-/}")
+parent=$workspace
+while [ "$parent" != / ] && [ "$parent" != "$user_home" ]; do
+  if [ -e "$parent/.git" ]; then
+    workspace=$parent
+    break
+  fi
+  parent=${parent%/*}
+  parent=${parent:-/}
 done
 
-printf '%s\n' "Pinland sync could not find Codex's Node runtime." >&2
+search_path=${PATH:-}
+while [ -n "$search_path" ]; do
+  directory=${search_path%%:*}
+  case "$search_path" in
+    *:*) search_path=${search_path#*:} ;;
+    *) search_path= ;;
+  esac
+  case "$directory" in /*) ;; *) continue ;; esac
+  [ -x "$directory/node" ] || continue
+  canonical_directory=$(/usr/bin/readlink -f "$directory" 2>/dev/null) || continue
+  canonical_node=$(/usr/bin/readlink -f "$directory/node" 2>/dev/null) || continue
+  case "$canonical_directory/" in */node_modules/.bin/) continue ;; esac
+  if [ "$workspace" != / ] && [ "$workspace" != "$user_home" ]; then
+    case "$canonical_directory/" in "$workspace/"*) continue ;; esac
+    case "$canonical_node" in "$workspace/"*) continue ;; esac
+  fi
+  try_node "$directory/node" "$@"
+done
+
+printf '%s\n' 'Pinland sync could not find a compatible Node.js runtime in Codex or PATH.' >&2
 exit 127

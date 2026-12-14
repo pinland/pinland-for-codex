@@ -248,6 +248,52 @@ test("native hook load failures and missing own hooks never authorize a package 
   }
 });
 
+test("automatic read-only connection refresh observes review without reconnecting or repeating installation", async () => {
+  let now = 100_000, installed = false, nativeTrusted = false, starts = 0, ownedTask = false;
+  const hookReply = trusted => ({ data: [{ hooks: [{ pluginId: "pinland-for-codex@pinland",
+    enabled: true, trustStatus: trusted ? "trusted" : "modified" }], errors: [] }] });
+  const f = fixture({ request: method => {
+    if (method === "plugin/install") { installed = true; return { appsNeedingAuth: [] }; }
+    // Reproduce the long-lived connection retaining its pre-review snapshot.
+    if (method === "hooks/list") return hookReply(!installed);
+  } });
+  const sync = new PluginUpdateSync({ identity, protocolVersion: 37, readIdentity,
+    now: () => now, journal: f.journal, sourceMigrationEnabled: true, verifyMigrationTarget: async () => true,
+    hasOwnedTasks: () => ownedTask,
+    installedForHandoff: () => installed ? { version, entry: "/verified/cache/mcp/pins-sync-server.mjs" } : undefined,
+    startCompanion: async () => { starts++; return true; } });
+  const send = async (route, token) => {
+    assert.equal(route, "/v1/plugin/status");
+    assert.equal(token, "original-pairing");
+    return { status: 200, json: target }; // No explicit recovery_request nonce.
+  };
+  await sync.refresh(f.client, send, "original-pairing", "initial");
+  assert.equal(sync.issue, "review_required");
+  assert.equal(starts, 0);
+  nativeTrusted = true;
+  now += 31_000;
+  await sync.refresh(f.client, send, "original-pairing", "initial");
+  assert.equal(sync.issue, "review_required", "Repeating the stale connection's query alone cannot observe trust");
+
+  const freshClient = { request: (method, params) => method === "hooks/list"
+    ? Promise.resolve(hookReply(nativeTrusted)) : f.client.request(method, params) };
+  ownedTask = true;
+  now += 31_000;
+  await sync.refresh(freshClient, send, "original-pairing", "automatic-review-refresh");
+  assert.equal(sync.state, "reload_required");
+  assert.equal(sync.issue, undefined);
+  assert.equal(starts, 0, "Refreshing trust must not stop or hand off an active task owner");
+  ownedTask = false;
+  now += 61_000;
+  await sync.refresh(freshClient, send, "original-pairing", "automatic-review-refresh");
+  assert.equal(starts, 1);
+  assert.equal(f.calls.filter(call => call.method === "plugin/install").length, 1);
+  assert.equal(f.journal.memory.recoveryRequest, "");
+  assert.equal(f.journal.memory.attempts, 1);
+  assert.ok(f.calls.every(call => ["plugin/installed", "plugin/read", "marketplace/remove", "marketplace/add",
+    "plugin/install", "hooks/list"].includes(call.method)), "No trust writes, pairing or task mutations");
+});
+
 test("hook-read failure after native installation keeps its receipt and resumes without reinstalling", async () => {
   let installed = false, recovered = false, starts = 0, now = 100000;
   const f = fixture({ request: method => {

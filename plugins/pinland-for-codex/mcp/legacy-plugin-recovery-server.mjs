@@ -51,15 +51,22 @@ function acquireRecovery() {
 }
 const request = (body, token) => new Promise(resolve => {
   const bytes = Buffer.from(JSON.stringify(body));
+  const unavailable = () => resolve({ status: 0 });
   const req = http.request({ host: "127.0.0.1", port: 53631, path: "/v1/plugin/recovery", method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Content-Length": bytes.length } }, res => {
     let buffer = "";
-    res.on("data", chunk => { if (buffer.length < 65536) buffer += chunk; else res.destroy(); });
+    let byteCount = 0;
+    res.on("data", chunk => {
+      byteCount += chunk.length;
+      if (byteCount <= 65536) buffer += chunk;
+      else { unavailable(); res.destroy(); }
+    });
     res.on("end", () => { let json; try { json = JSON.parse(buffer); } catch {} resolve({ status: res.statusCode, json }); });
-    res.on("error", () => resolve({ status: 0 }));
+    res.once("error", unavailable);
+    res.once("close", () => { if (!res.complete) unavailable(); });
   });
-  req.setTimeout(5000, () => req.destroy());
-  req.on("error", () => resolve({ status: 0 }));
+  req.setTimeout(5000, () => { unavailable(); req.destroy(); });
+  req.on("error", unavailable);
   req.end(bytes);
 });
 async function recover() {

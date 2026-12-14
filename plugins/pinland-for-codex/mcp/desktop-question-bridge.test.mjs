@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DesktopQuestionBridge, normalizeDesktopQuestion, desktopQuestionAnswer,
-  patchQuestionRequests, hasQuestionReceipt } from "./desktop-question-bridge.mjs";
+import { DesktopQuestionBridge, patchQuestionRequests, hasQuestionReceipt } from "./desktop-question-bridge.mjs";
+import { normalizeCodexQuestion as normalizeDesktopQuestion, codexQuestionAnswer as desktopQuestionAnswer } from "./codex-user-input.mjs";
 
 const request = (id = 7) => ({ id, method: "item/tool/requestUserInput", params: {
   threadId: "task", turnId: "turn", questions: [

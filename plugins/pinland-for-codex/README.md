@@ -2,15 +2,40 @@
 
 This plugin connects Codex App and Codex CLI tasks to the local Pinland Mac app.
 
+Codex usage details show account quota from `account/rateLimits/read`, including
+every returned primary/secondary window, its remaining percentage and reset
+time. A 300-minute window displays as a 5-hour limit. Daily usage includes
+log-backed requests that settled since local midnight. The
+Codex-managed companion reads active and archived rollouts in its local Codex
+directory and sends aggregated counts, timings, and model names to the paired
+Pinland app over loopback.
+
+Input displayed in the daily table excludes cached reads. The hit rate uses all
+input tokens as its denominator. Average output speed uses response output and
+aggregate generation time. TTFT is the request-level median, from the request
+trigger to the first reasoning or reply event. This follows the local Codex
+timing and accounting used by [Tokei 1.0.56](https://github.com/cclank/tokei/blob/v1.0.56/CALCULATION.md).
+
 The normal setup takes two actions:
 
 1. Open Pinland Settings and choose **Install & Connect**.
-2. Review and confirm the standard Codex plugin screen once.
+2. Confirm the Codex plugin installation, then review Pinland for Codex in
+   **Codex Settings → Hooks** if Codex asks for hook trust.
 
 Pinland opens the signed plugin snapshot included in the app bundle. Pairing
 then finishes automatically, with no Terminal command, copied token, or
 configuration-file edit. Use Codex's normal sidebar **Pin** action on any task
 worth keeping.
+
+When an update needs review, Pinland shows the Hooks settings path and the
+steps to complete it. Any separate plugin authorization remains on Codex's
+plugin page. While review is pending, authenticated health checks periodically
+ask the companion to rebuild only its read-only sync connection, so Codex's
+cached pre-review trust state cannot require a manual Reconnect. Trust still
+comes exclusively from Codex. This refresh keeps the pairing token, task owners,
+pin order and hidden cards, and does not reset the durable install retry budget.
+The app-side recovery also works with existing source-migration-capable
+companions; it does not require updating the plugin first.
 
 Pinland mirrors only Codex's native Pinned section, including unpinning and
 manual ordering. Other new tasks stay out of the notch. Removing a card only

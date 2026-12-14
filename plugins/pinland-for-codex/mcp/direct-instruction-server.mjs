@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
 
 import { normalizeInstructionCommand } from "./outbound-instructions.mjs";
+import { attentionSessionIDs, DESKTOP_ATTENTION_PATH } from "./desktop-thread-attention.mjs";
 
 export const DIRECT_INSTRUCTION_HOST = "127.0.0.1";
 export const DIRECT_INSTRUCTION_PORT = 53_632;
@@ -90,13 +91,15 @@ export function createDirectInstructionServer({
   host = DIRECT_INSTRUCTION_HOST,
   port = DIRECT_INSTRUCTION_PORT,
   tokenProvider,
-  dispatch
+  dispatch,
+  readAttention
 }) {
   if (typeof tokenProvider !== "function" || typeof dispatch !== "function") {
     throw new TypeError("tokenProvider and dispatch are required");
   }
   const server = http.createServer(async (request, response) => {
-    if (request.method !== "POST" || request.url !== "/v1/instructions/send") {
+    const attention = request.url === DESKTOP_ATTENTION_PATH && typeof readAttention === "function";
+    if (request.method !== "POST" || (request.url !== "/v1/instructions/send" && !attention)) {
       writeResponse(response, 404);
       return;
     }
@@ -105,13 +108,27 @@ export function createDirectInstructionServer({
       return;
     }
 
-    let command;
+    let body;
     try {
-      command = normalizeInstructionCommand(await readJSONBody(request));
+      body = await readJSONBody(request);
     } catch (error) {
       writeResponse(response, error?.statusCode === 413 ? 413 : 400);
       return;
     }
+    if (attention) {
+      const ids = attentionSessionIDs(body);
+      if (!ids) { writeResponse(response, 400); return; }
+      const abort = new AbortController();
+      response.once("close", () => abort.abort());
+      try {
+        const sessions = await readAttention(ids, abort.signal);
+        if (!abort.signal.aborted) writeResponse(response, 200, { schema_version: 1, sessions });
+      } catch {
+        if (!abort.signal.aborted) writeResponse(response, 503);
+      }
+      return;
+    }
+    const command = normalizeInstructionCommand(body);
     if (!command) {
       writeResponse(response, 400);
       return;

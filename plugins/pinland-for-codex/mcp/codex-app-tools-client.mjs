@@ -55,6 +55,7 @@ export function codexAppToolsInstructionParams(command) {
       prompt: command.prompt,
       hostId: "local"
     },
+    callerSource: "codex",
     callId: `pinland-command-${command.command_id}`,
     namespace: "codex_app",
     // The host records a cross-task message on this source task. Using the

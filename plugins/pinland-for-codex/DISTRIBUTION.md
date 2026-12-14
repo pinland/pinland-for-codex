@@ -18,7 +18,8 @@ Before enabling the feature in an App Store release:
 5. Choose **Install & Connect** in Pinland Settings and accept Codex's required
    hook trust review. Verify there is no Terminal command, copied token, or
    configuration-file edit in the end-user flow.
-6. Start an unpinned control task and verify that it never appears in Pinland.
+6. Start an unpinned control task and verify that it creates no shelf card.
+   Verify that the task's usage is included in today's totals.
 7. Pin one Codex App task with Codex's native sidebar action. Without sending a
    prompt, verify it appears in Pinland, then verify native reorder and unpin
    are mirrored. Hover the card and verify its recent user messages and final
@@ -55,5 +56,6 @@ Pinland itself has no prompt
 outbox or follow-up queue: every click is one live request, and old state is
 never replayed after launch. Codex alone
 decides how an instruction sent to an already-running task is scheduled.
-The sandboxed Pinland app never receives direct filesystem or process access to
-Codex data.
+The sandboxed Pinland app receives the optional daily statistics as aggregates
+through the same authenticated loopback bridge. Codex hosts the companion
+that reads its local logs.

@@ -1,4 +1,5 @@
 import { desktopFollowerTurnStartParams } from "./codex-desktop-ipc-client.mjs";
+import { codexDelegation, decodedDelegationInput } from "./codex-delegation.mjs";
 
 const OPEN = "<send_user_message_question_reply>";
 const CLOSE = "</send_user_message_question_reply>";
@@ -30,7 +31,28 @@ function itemProjection(item) {
       clientUserMessageId: item.clientUserMessageId,
       [item.type === "userMessage" ? "content" : "input"]: structuredClone(input) };
   }
+  if (delegatedAnswers(item)) return { ...base, namespace: item.namespace, name: item.name, output: item.output };
   return base;
+}
+
+function delegatedAnswers(item, sessionID) {
+  const delegation = codexDelegation(item);
+  if (!delegation || (sessionID !== undefined && delegation.sourceThreadID !== sessionID)) return null;
+  return parseAsyncQuestionReply([{ type: "text", text: decodedDelegationInput(delegation.input) }]);
+}
+
+/** Latest question and recent receipts from the companion's indexed history. */
+export function asyncQuestionHistoryFromRows(liveTurn, rows) {
+  if (!liveTurn?.turn_id || !Array.isArray(rows)) return {};
+  const latest = { turnId: liveTurn.turn_id, status: liveTurn.status, turnStartedAtMs: 1, items: [] };
+  const earlier = { turnStartedAtMs: 0, items: [] };
+  for (const row of [...rows].reverse()) {
+    const item = itemProjection(row.item);
+    const explicitQuestion = item.delivery === "async" && Array.isArray(item.questions) && item.questions.length > 0;
+    if (!explicitQuestion && !item.content && !item.input && !item.output) continue;
+    (row.turnId === latest.turnId ? latest : earlier).items.push(item);
+  }
+  return { latest, earlier };
 }
 
 function turnProjection(turn) {
@@ -108,18 +130,19 @@ export function patchAsyncQuestionTurns(previous, patches) {
   return prune(turns);
 }
 
-export function asyncAnswerReceipts(turns) {
+export function asyncAnswerReceipts(turns, sessionID) {
   return Object.values(turns).flatMap(t => t.items.flatMap(item => {
+    if (item.type === "functionCallOutput" && sessionID) return delegatedAnswers(item, sessionID) ?? [];
     if (item.type === "steeringUserMessage" && item.status !== "accepted") return [];
     if (item.type !== "userMessage" && item.type !== "steeringUserMessage") return [];
     return parseAsyncQuestionReply(item.type === "userMessage" ? item.content : item.input) ?? [];
   }));
 }
 
-export function pendingAsyncQuestions(turns) {
+export function pendingAsyncQuestions(turns, sessionID) {
   const latest = Object.values(turns).sort((a, b) => (b.turnStartedAtMs ?? 0) - (a.turnStartedAtMs ?? 0))[0];
   if (!latest || !bounded(latest.turnId, 200)) return [];
-  const answered = new Set(asyncAnswerReceipts(turns).map(r => r.questionItemId));
+  const answered = asyncAnswerReceipts(turns, sessionID);
   return latest.items.flatMap(item => {
     if (item.delivery !== "async" || !bounded(item.id, 120)) return [];
     const qs = item.questions?.length ? item.questions : [{ title: item.text, options: [] }];
@@ -133,7 +156,8 @@ export function pendingAsyncQuestions(turns) {
       || q.options.length > 8 || q.options.some(o => !bounded(o.label, 300) || !o.label.trim())
       || new Set(q.options.map(o => o.label)).size !== q.options.length)) return [];
     // A group may be partly answered in Desktop. Present only remaining IDs.
-    const pending = questions.filter(q => !answered.has(q.id));
+    const pending = questions.filter(q => !answered.some(answer =>
+      answer.questionItemId === q.id && answer.question === q.question));
     if (!pending.length || Buffer.byteLength(JSON.stringify(pending)) > 24000) return [];
     return [{ transport: "async", requestID: `async:${item.id}`, turnID: latest.turnId, input: { questions: pending } }];
   });
@@ -158,8 +182,8 @@ export function asyncQuestionRoute(sessionID, question, response, commandID, tur
     params: desktopFollowerTurnStartParams({ session_id: sessionID, command_id: commandID, prompt: text }) };
 }
 
-export function hasAsyncQuestionReceipt(turns, question, response) {
-  const receipts = asyncAnswerReceipts(turns);
+export function hasAsyncQuestionReceipt(turns, question, response, sessionID) {
+  const receipts = asyncAnswerReceipts(turns, sessionID);
   return question.input.questions.every(q => receipts.some(r => r.questionItemId === q.id
     && r.question === q.question && r.answer === response.answers[q.id].answers[0]));
 }

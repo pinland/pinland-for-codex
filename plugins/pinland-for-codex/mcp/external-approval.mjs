@@ -157,8 +157,9 @@ export async function discoverRolloutPath(
  * tool can be under automatic review, already approved, or still executing;
  * none of those states proves that a person needs to act. */
 export class ExternalApprovalSnapshotTracker {
-  constructor({ nativeApproval = () => undefined } = {}) {
+  constructor({ nativeApproval = () => undefined, desktopAttention = () => undefined } = {}) {
     this.nativeApproval = nativeApproval;
+    this.desktopAttention = desktopAttention;
   }
 
   async attach(sessions) {
@@ -168,6 +169,16 @@ export class ExternalApprovalSnapshotTracker {
         ? cleanIdentifier(session.live_turn.turn_id) : undefined;
       const marker = sessionID && turnID
         ? boundExternalApproval(this.nativeApproval(sessionID, turnID)) : undefined;
+      const fallback = sessionID ? boundExternalApproval(this.desktopAttention(sessionID)) : undefined;
+      if (fallback?.turn_id && !marker
+          && (!turnID || turnID === fallback.turn_id)) {
+        // A separate read-only app-server can report interrupted while the
+        // Desktop owner is still waiting. Publish the owner's wait without
+        // synthesizing a live turn or a terminal transition.
+        return { ...session,
+          ...(session.live_turn?.is_active === false ? { live_turn: null } : {}),
+          external_approval: fallback };
+      }
       return { ...session, external_approval: marker?.turn_id === turnID ? marker || null : null };
     });
   }

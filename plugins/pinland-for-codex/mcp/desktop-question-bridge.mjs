@@ -1,54 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { CodexDesktopIPCClient } from "./codex-desktop-ipc-client.mjs";
+import { USER_INPUT_METHOD as METHOD, normalizeCodexQuestion, codexQuestionAnswer } from "./codex-user-input.mjs";
 import { externalApprovalFromDesktopRequests, projectDesktopApprovalRequest } from "./external-approval.mjs";
 import { projectAsyncQuestionTurns, patchAsyncQuestionTurns, pendingAsyncQuestions,
-  hasAsyncQuestionReceipt, asyncQuestionRoute } from "./desktop-async-questions.mjs";
+  hasAsyncQuestionReceipt, asyncQuestionRoute, asyncReplyText } from "./desktop-async-questions.mjs";
 
-const METHOD = "item/tool/requestUserInput";
 const safeText = (v, n) => typeof v === "string" && v.trim().length > 0 && v.length <= n;
 const sameID = (a, b) => typeof a === typeof b && a === b;
-const validID = (id) => safeText(id, 200) || Number.isSafeInteger(id);
 const badKeys = new Set(["__proto__", "prototype", "constructor"]);
-
-/** Only ordinary, non-secret questions. Tool permissions and connector
- * authorization remain on their original approval transports. */
-export function normalizeDesktopQuestion(request, sessionID) {
-  const p = request?.params;
-  if (request?.method !== METHOD || !validID(request.id)
-      || p?.threadId !== sessionID || !safeText(p?.turnId, 200)
-      || !Array.isArray(p.questions) || p.questions.length < 1 || p.questions.length > 3) return null;
-  const questions = [];
-  for (const q of p.questions) {
-    if (!safeText(q?.id, 200) || badKeys.has(q.id) || !safeText(q.question, 2000)
-        || typeof q.header !== "string" || q.header.length > 100 || q.isSecret === true
-        || (q.isSecret !== undefined && typeof q.isSecret !== "boolean")
-        || (q.isOther !== undefined && typeof q.isOther !== "boolean")) return null;
-    const options = q.options ?? [];
-    if (!Array.isArray(options) || options.length > 8
-        || options.some(o => !safeText(o?.label, 300) || typeof o.description !== "string" || o.description.length > 2000)
-        || new Set(options.map(o => o.label)).size !== options.length) return null;
-    // No-option questions are free text. Otherwise honor the native Other flag.
-    const isOther = options.length === 0 || q.isOther === true;
-    questions.push({ id: q.id, question: q.question, header: q.header,
-      options: options.map(({ label, description }) => ({ label, description })),
-      multiSelect: false, isOther, isSecret: false });
-  }
-  if (new Set(questions.map(q => q.id)).size !== questions.length
-      || Buffer.byteLength(JSON.stringify(questions)) > 24000) return null;
-  return { requestID: request.id, turnID: p.turnId, input: { questions } };
-}
-
-export function desktopQuestionAnswer(question, values) {
-  if (!values || typeof values !== "object" || Array.isArray(values)
-      || Object.keys(values).length !== question.input.questions.length) return null;
-  const pairs = [];
-  for (const q of question.input.questions) {
-    if (!Object.hasOwn(values, q.id) || !safeText(values[q.id], 4000)
-        || (!q.isOther && !q.options.some(o => o.label === values[q.id]))) return null;
-    pairs.push([q.id, { answers: [values[q.id]] }]);
-  }
-  return { answers: Object.fromEntries(pairs) };
-}
 
 // Retain only requests, never the conversation transcript. Unrelated requests
 // retain their position but not their potentially sensitive parameters.
@@ -133,11 +92,15 @@ export function hasQuestionReceipt(value, question, response) {
 /** A single elected companion observes pinned native tasks. No new executor,
  * permission approval, terminal automation, or background answer generation. */
 export class DesktopQuestionBridge {
-  constructor({ bridgeRequest, clientFactory = opts => new CodexDesktopIPCClient(opts), now = Date.now }) {
+  constructor({ bridgeRequest, clientFactory = opts => new CodexDesktopIPCClient(opts),
+    readAsyncHistory, sendAsyncReply, now = Date.now }) {
     this.bridgeRequest = bridgeRequest;
     this.clientFactory = clientFactory;
     this.now = now;
     this.states = new Map();
+    this.historyStates = new Map();
+    this.readAsyncHistory = readAsyncHistory;
+    this.sendAsyncReply = sendAsyncReply;
     this.retryAt = 0;
     this.busy = false;
   }
@@ -146,7 +109,7 @@ export class DesktopQuestionBridge {
     if (this.busy) return;
     this.busy = true;
     try {
-      if (this.token !== token || this.epoch !== epoch) this.close();
+      if (this.token !== token || this.epoch !== epoch) this.closeNative();
       this.token = token; this.epoch = epoch;
       if (!epoch || !token || this.now() < this.retryAt) return;
       const wanted = new Set(sessionIDs.filter(id => safeText(id, 200)).slice(0, 64));
@@ -154,7 +117,7 @@ export class DesktopQuestionBridge {
       if (!wanted.size) { this.client?.close(); this.client = null; return; }
       if (!this.client) {
         this.client = this.clientFactory({ onBroadcast: m => this.receive(m), onDisconnect: () => {
-          this.close(); this.retryAt = this.now() + 10000;
+          this.closeNative(); this.retryAt = this.now() + 10000;
         }});
         await this.client.start();
       }
@@ -181,7 +144,7 @@ export class DesktopQuestionBridge {
           if (this.client === client) this.states.set(id, { id, checkedAt: this.now(), revision: null, requests: [], seen: new Set() });
         }
       }));
-    } catch { this.close(); this.retryAt = this.now() + 10000; }
+    } catch { this.closeNative(); this.retryAt = this.now() + 10000; }
     finally { this.busy = false; }
   }
 
@@ -196,6 +159,39 @@ export class DesktopQuestionBridge {
     const state = this.states.get(sessionID);
     if (!state?.owner || state.revision === null) return undefined;
     return externalApprovalFromDesktopRequests(state.requests, sessionID, liveTurnID);
+  }
+
+  hasSnapshot(sessionID) {
+    const state = this.states.get(sessionID);
+    return Boolean(state?.owner && state.revision !== null);
+  }
+
+  /** Indexed native question items are available even on hosts without IPC. */
+  updateFromHistory(snapshots, token, epoch, providerAvailable = true) {
+    if (!this.sendAsyncReply || !this.readAsyncHistory) return;
+    if (token !== this.historyToken || epoch !== this.historyEpoch) {
+      for (const state of this.historyStates.values()) this.removeHistory(state);
+    }
+    this.historyToken = token; this.historyEpoch = epoch;
+    for (const [id, state] of this.historyStates) {
+      if (!snapshots.has(id) || (this.hasSnapshot(id) && !state.active && !state.failed)) {
+        this.removeHistory(state);
+      }
+    }
+    for (const [id, turns] of snapshots) {
+      let state = this.historyStates.get(id);
+      if (!state) {
+        if (!providerAvailable || this.hasSnapshot(id) || !pendingAsyncQuestions(turns, id).length) continue;
+        state = { id, history: true, requests: [], seen: new Set(), active: null };
+        this.historyStates.set(id, state);
+      }
+      state.asyncTurns = turns;
+      if (state.active && this.now() - (state.lastLease ?? 0) >= 5000) {
+        state.lastLease = this.now();
+        void this.status(state.active, "lease");
+      }
+      this.observe(state);
+    }
   }
 
   receive(message) {
@@ -215,19 +211,7 @@ export class DesktopQuestionBridge {
         state.asyncTurns = patchAsyncQuestionTurns(state.asyncTurns ?? {}, change.patches);
       } else throw Error("revision gap");
       state.revision = change.revision;
-      if (state.failed && !this.current(state, state.failed)) {
-        void this.status(state.failed, "expired");
-        state.failed = null;
-      }
-      const active = state.active;
-      if (active?.response && (active.question.transport === "async"
-          ? hasAsyncQuestionReceipt(state.asyncTurns, active.question, active.response)
-          : hasQuestionReceipt(change, active.question, active.response))) {
-        this.finish(state, "confirmed");
-      } else if (active && !active.response && !this.current(state, active)) {
-        this.finish(state, "expired");
-      }
-      this.present(state);
+      this.observe(state, change);
     } catch {
       this.finish(state, "expired");
       state.requests = []; state.revision = null;
@@ -237,21 +221,45 @@ export class DesktopQuestionBridge {
     }
   }
 
+  observe(state, change) {
+    if (state.failed && !this.current(state, state.failed)) {
+      void this.status(state.failed, "expired");
+      state.failed = null;
+    }
+    const active = state.active;
+    if (active?.response && (active.question.transport === "async"
+        ? hasAsyncQuestionReceipt(state.asyncTurns, active.question, active.response, state.id)
+        : hasQuestionReceipt(change, active.question, active.response))) {
+      this.finish(state, "confirmed");
+    } else if (active && !active.response && !this.current(state, active)) {
+      this.finish(state, "expired");
+    }
+    this.present(state);
+  }
+
+  owns(state, active) {
+    const states = state.history ? this.historyStates : this.states;
+    return states.get(state.id) === state && state.active === active;
+  }
+
   current(state, active) {
-    if (active.question.transport === "async") return pendingAsyncQuestions(state.asyncTurns ?? {})
+    if (active.question.transport === "async") return pendingAsyncQuestions(state.asyncTurns ?? {}, state.id)
       .some(q => JSON.stringify(q) === active.key);
     return state.requests.some(r => {
-      const q = normalizeDesktopQuestion(r, state.id);
+      const q = normalizeCodexQuestion(r, state.id);
       return q && JSON.stringify(q) === active.key;
     });
   }
 
   present(state) {
     if (state.active || state.failed || state.seen.size >= 128) return;
-    const question = [...state.requests.map(r => normalizeDesktopQuestion(r, state.id)), ...pendingAsyncQuestions(state.asyncTurns ?? {})]
+    const history = this.historyStates.get(state.id);
+    if (!state.history && (history?.active || history?.failed)) return;
+    const question = [...state.requests.map(r => normalizeCodexQuestion(r, state.id)), ...pendingAsyncQuestions(state.asyncTurns ?? {}, state.id)]
       .find(q => q && !state.seen.has(JSON.stringify(q)));
     if (!question) return;
-    const active = { id: randomUUID(), question, key: JSON.stringify(question), token: this.token };
+    const active = { id: randomUUID(), question, key: JSON.stringify(question),
+      token: state.history ? this.historyToken : this.token };
     state.seen.add(active.key); state.active = active;
     void this.answer(state, active);
   }
@@ -260,17 +268,19 @@ export class DesktopQuestionBridge {
     try {
       const result = await this.bridgeRequest("/v1/questions", active.token,
         { id: active.id, sessionID: state.id, turnID: active.question.turnID, input: active.question.input }, 590000);
-      if (this.states.get(state.id) !== state || state.active !== active) return;
+      if (!this.owns(state, active)) return;
       if (result.status !== 200) { this.finish(state, "expired"); return; }
-      const response = desktopQuestionAnswer(active.question, result.json?.answers);
+      const response = codexQuestionAnswer(active.question, result.json?.answers);
       if (!response || !this.current(state, active)) { this.finish(state, "expired"); return; }
+      if (state.history) {
+        await this.answerFromHistory(state, active, response);
+        return;
+      }
       const client = this.client;
       const owner = await client.findThreadOwner(state.id);
       if (this.states.get(state.id) !== state || state.active !== active || owner !== state.owner
           || !this.current(state, active)) { this.finish(state, "expired"); return; }
-      active.response = response;
-      active.timer = setTimeout(() => { if (state.active === active) this.finish(state, "failed"); }, 15000);
-      active.timer.unref?.();
+      this.waitForReceipt(state, active, response);
       // Exactly once. {ok:true} is only route acknowledgement; it also occurs
       // for missing requests. Wait for the matching native response item.
       const route = active.question.transport === "async"
@@ -285,6 +295,33 @@ export class DesktopQuestionBridge {
     } catch { if (state.active === active) this.finish(state, "failed"); }
   }
 
+  async answerFromHistory(state, active, response) {
+    const latest = await this.readAsyncHistory(state.id);
+    if (!this.owns(state, active)) return;
+    if (hasAsyncQuestionReceipt(latest, active.question, response, state.id)) {
+      this.finish(state, "confirmed");
+      return;
+    }
+    if (!this.current({ ...state, asyncTurns: latest }, active)) {
+      this.finish(state, "expired");
+      return;
+    }
+    this.waitForReceipt(state, active, response);
+    const result = await this.sendAsyncReply({
+      schema_version: 1, session_id: state.id, command_id: active.id,
+      prompt: asyncReplyText(active.question, response)
+    }, active.token);
+    if (this.owns(state, active) && !result.accepted && result.error_code !== "delivery_uncertain") {
+      this.finish(state, "failed");
+    }
+  }
+
+  waitForReceipt(state, active, response) {
+    active.response = response;
+    active.timer = setTimeout(() => { if (this.owns(state, active)) this.finish(state, "failed"); }, 15000);
+    active.timer.unref?.();
+  }
+
   async status(active, outcome) {
     try { await this.bridgeRequest("/v1/questions/status", active.token, { id: active.id, outcome }, 1500); } catch {}
   }
@@ -293,6 +330,7 @@ export class DesktopQuestionBridge {
     const active = state.active;
     if (!active) return;
     state.active = null;
+    if (state.history && outcome === "confirmed") this.states.get(state.id)?.seen.add(active.key);
     if (outcome === "failed") state.failed = active;
     clearTimeout(active.timer);
     void this.status(active, outcome);
@@ -305,9 +343,20 @@ export class DesktopQuestionBridge {
     this.states.delete(state.id);
   }
 
-  close() {
+  removeHistory(state) {
+    this.finish(state, "expired");
+    if (state.failed) void this.status(state.failed, "expired");
+    this.historyStates.delete(state.id);
+  }
+
+  closeNative() {
     for (const state of [...this.states.values()]) this.remove(state);
     this.client?.close();
     this.client = null;
+  }
+
+  close() {
+    this.closeNative();
+    for (const state of this.historyStates.values()) this.removeHistory(state);
   }
 }
